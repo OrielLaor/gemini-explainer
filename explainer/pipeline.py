@@ -81,12 +81,18 @@ def save_explanations(explanations: list[SlideExplanation], output_path: Path) -
     )
 
 
-def explain_presentation(pptx_path: str | Path) -> Path:
-    """Explain every slide of a .pptx file and return the path of the saved JSON."""
+def explain_presentation(
+    pptx_path: str | Path, output_path: str | Path | None = None
+) -> Path:
+    """Explain every slide of a .pptx file and return the path of the saved JSON.
+
+    By default the JSON is saved next to the presentation (see output_path_for).
+    """
     slides = extract_slides(str(pptx_path))
     explanations = asyncio.run(explain_slides(slides))
     succeeded = sum(1 for item in explanations if item.error is None)
     logger.info("Explained %d of %d slides", succeeded, len(explanations))
-    output_path = output_path_for(pptx_path)
+    output_path = Path(output_path) if output_path else output_path_for(pptx_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     save_explanations(explanations, output_path)
     return output_path
