@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -13,14 +14,20 @@ from explainer.pptx_parser import Slide, extract_slides
 # Upper bound on requests in flight at once, to stay within the API rate limits.
 MAX_CONCURRENT_REQUESTS = 5
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class SlideExplanation:
-    """Gemini's explanation of one slide, saved as one item of the output JSON."""
+    """The result for one slide, saved as one item of the output JSON.
+
+    Exactly one of `explanation` and `error` is set.
+    """
 
     slide_number: int
     slide_text: str
-    explanation: str
+    explanation: str | None = None
+    error: str | None = None
 
 
 def output_path_for(pptx_path: str | Path) -> Path:
@@ -28,13 +35,26 @@ def output_path_for(pptx_path: str | Path) -> Path:
     return Path(pptx_path).with_suffix(".json")
 
 
+def _describe_error(error: Exception) -> str:
+    """Return a short, readable description of why a slide failed."""
+    return f"{type(error).__name__}: {error}"
+
+
 async def _explain_with_limit(
     client: genai.Client, slide: Slide, semaphore: asyncio.Semaphore
 ) -> SlideExplanation:
-    """Explain one slide, waiting for a free slot in the semaphore first."""
+    """Explain one slide, waiting for a free slot in the semaphore first.
+
+    Any error is logged and recorded in the result instead of being raised,
+    so one failing slide does not stop the rest of the presentation.
+    """
     async with semaphore:
-        explanation = await explain_slide(client, slide)
-    return SlideExplanation(slide.number, slide.text, explanation)
+        try:
+            explanation = await explain_slide(client, slide)
+        except Exception as error:  # noqa: BLE001 - isolate failures per slide
+            logger.error("Slide %d failed: %s", slide.number, _describe_error(error))
+            return SlideExplanation(slide.number, slide.text, error=_describe_error(error))
+    return SlideExplanation(slide.number, slide.text, explanation=explanation)
 
 
 async def explain_slides(slides: list[Slide]) -> list[SlideExplanation]:
@@ -59,6 +79,8 @@ def explain_presentation(pptx_path: str | Path) -> Path:
     """Explain every slide of a .pptx file and return the path of the saved JSON."""
     slides = extract_slides(str(pptx_path))
     explanations = asyncio.run(explain_slides(slides))
+    succeeded = sum(1 for item in explanations if item.error is None)
+    logger.info("Explained %d of %d slides", succeeded, len(explanations))
     output_path = output_path_for(pptx_path)
     save_explanations(explanations, output_path)
     return output_path
