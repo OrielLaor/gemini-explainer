@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.shapes.base import BaseShape
+from pptx.table import _Cell
 
 # Runs of spaces, tabs and non-breaking spaces (\xa0) inside a line.
 _INLINE_WHITESPACE = re.compile(r"[ \t\xa0]+")
@@ -32,8 +33,13 @@ def clean_text(text: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
+def _table_row_text(cells: Iterable[_Cell]) -> str:
+    """Join one table row into a single line, with cells separated by " | "."""
+    return " | ".join(" ".join(cell.text.split()) for cell in cells)
+
+
 def _iter_shape_texts(shapes: Iterable[BaseShape]) -> Iterator[str]:
-    """Yield the raw text of every text box, table cell and grouped shape."""
+    """Yield the raw text of every text box, table row and grouped shape."""
     for shape in shapes:
         if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
             yield from _iter_shape_texts(shape.shapes)
@@ -41,8 +47,7 @@ def _iter_shape_texts(shapes: Iterable[BaseShape]) -> Iterator[str]:
             yield shape.text_frame.text
         elif getattr(shape, "has_table", False):
             for row in shape.table.rows:
-                for cell in row.cells:
-                    yield cell.text
+                yield _table_row_text(row.cells)
 
 
 def extract_slides(pptx_path: str) -> list[Slide]:
