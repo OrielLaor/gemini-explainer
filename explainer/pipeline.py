@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from google import genai
+from google.genai import errors
 
 from explainer.gemini_client import create_client, explain_slide
 from explainer.pptx_parser import Slide, extract_slides
@@ -36,7 +37,12 @@ def output_path_for(pptx_path: str | Path) -> Path:
 
 
 def _describe_error(error: Exception) -> str:
-    """Return a short, readable description of why a slide failed."""
+    """Return a short, readable description of why a slide failed.
+
+    API errors keep only the status and message, not the whole response body.
+    """
+    if isinstance(error, errors.APIError):
+        return f"Gemini API error {error.code} {error.status}: {error.message}"
     return f"{type(error).__name__}: {error}"
 
 
