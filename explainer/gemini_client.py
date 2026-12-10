@@ -76,10 +76,14 @@ def _suggested_retry_delay(error: errors.APIError) -> float | None:
 
 
 def _backoff_delay(error: errors.APIError, attempt: int) -> float:
-    """Seconds to wait before the next attempt: Gemini's hint, else exponential."""
+    """Seconds to wait before the next attempt: Gemini's hint, else exponential.
+
+    Both are capped at MAX_BACKOFF_SECONDS: when the daily quota runs out, Gemini
+    may suggest waiting for hours, and we would rather fail the slide than hang.
+    """
     suggested = _suggested_retry_delay(error)
     if suggested is not None:
-        return suggested
+        return min(suggested, MAX_BACKOFF_SECONDS)
     return min(INITIAL_BACKOFF_SECONDS * 2 ** (attempt - 1), MAX_BACKOFF_SECONDS)
 
 
