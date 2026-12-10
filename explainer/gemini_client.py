@@ -15,11 +15,14 @@ API_KEY_ENV_VAR = "GEMINI_API_KEY"
 
 # Each request (one attempt) is cancelled if it takes longer than this.
 REQUEST_TIMEOUT_SECONDS = 60
-# Throttling (429) and temporary server errors are retried with exponential
-# backoff: wait 2s, 4s, 8s... between attempts, up to MAX_ATTEMPTS in total.
+# Throttling (429) and temporary server errors are retried. If Gemini says how
+# long to wait (retryDelay), we wait that long; otherwise we back off
+# exponentially: 2s, 4s, 8s, 16s, 32s (capped at 60s). Together the waits span
+# more than a minute, so a per-minute free-tier quota has time to reset.
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
-MAX_ATTEMPTS = 4
+MAX_ATTEMPTS = 6
 INITIAL_BACKOFF_SECONDS = 2.0
+MAX_BACKOFF_SECONDS = 60.0
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +56,33 @@ async def _request_explanation(client: genai.Client, slide: Slide) -> str:
     return (response.text or "").strip()
 
 
+def _suggested_retry_delay(error: errors.APIError) -> float | None:
+    """Return the wait time (in seconds) Gemini suggests in an error, if any.
+
+    A 429 response body looks like:
+    {"error": {"details": [{"@type": "...RetryInfo", "retryDelay": "37s"}]}}
+    """
+    body = error.details if isinstance(error.details, dict) else {}
+    error_body = body.get("error")
+    details = error_body.get("details", []) if isinstance(error_body, dict) else []
+    for detail in details:
+        delay = detail.get("retryDelay") if isinstance(detail, dict) else None
+        if isinstance(delay, str) and delay.endswith("s"):
+            try:
+                return float(delay[:-1])
+            except ValueError:
+                return None
+    return None
+
+
+def _backoff_delay(error: errors.APIError, attempt: int) -> float:
+    """Seconds to wait before the next attempt: Gemini's hint, else exponential."""
+    suggested = _suggested_retry_delay(error)
+    if suggested is not None:
+        return suggested
+    return min(INITIAL_BACKOFF_SECONDS * 2 ** (attempt - 1), MAX_BACKOFF_SECONDS)
+
+
 async def explain_slide(client: genai.Client, slide: Slide) -> str:
     """Explain one slide, with a per-request timeout and retries on throttling.
 
@@ -73,7 +103,7 @@ async def explain_slide(client: genai.Client, slide: Slide) -> str:
         except errors.APIError as error:
             if error.code not in RETRYABLE_STATUS_CODES or attempt >= MAX_ATTEMPTS:
                 raise
-            delay = INITIAL_BACKOFF_SECONDS * 2 ** (attempt - 1)
+            delay = _backoff_delay(error, attempt)
             logger.warning(
                 "Slide %d: Gemini returned %s, retrying in %.0fs (attempt %d/%d)",
                 slide.number, error.code, delay, attempt + 1, MAX_ATTEMPTS,
