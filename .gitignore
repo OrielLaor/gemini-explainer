@@ -1,0 +1,19 @@
+# Python cache
+__pycache__/
+*.pyc
+
+# pytest cache
+.pytest_cache/
+
+# macOS
+.DS_Store
+
+# Editors
+.vscode/
+.idea/
+
+# Secrets
+.env
+
+# Generated explanations (output JSON is written next to the .pptx)
+tests/data/*.json
