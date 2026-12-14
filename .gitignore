@@ -17,3 +17,6 @@ __pycache__/
 
 # Generated explanations (output JSON is written next to the .pptx)
 tests/data/*.json
+
+# Runtime data of the web system (uploads and explanations)
+data/
