@@ -16,6 +16,11 @@ from flask import Flask, jsonify, request
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 UPLOADS_DIR = DATA_DIR / "uploads"
 OUTPUTS_DIR = DATA_DIR / "outputs"
+# Uploads are written here first and moved into UPLOADS_DIR only when complete,
+# so the Explainer never reads a half-written file. Kept outside UPLOADS_DIR so
+# find_upload's glob can't match it, and inside DATA_DIR so the move is atomic
+# (Path.replace is atomic only within the same filesystem).
+TMP_DIR = DATA_DIR / "tmp"
 
 # Upload filename format: <timestamp>_<uid>_<original filename>
 # The timestamp and the uid never contain the separator, so the name can be
@@ -31,6 +36,7 @@ app = Flask(__name__)
 
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def build_upload_filename(original_name: str, timestamp: datetime, uid: str) -> str:
@@ -64,7 +70,13 @@ def upload():
 
     uid = uuid.uuid4().hex
     timestamp = datetime.now(timezone.utc)
-    file.save(UPLOADS_DIR / build_upload_filename(original_name, timestamp, uid))
+    filename = build_upload_filename(original_name, timestamp, uid)
+    temp_path = TMP_DIR / filename
+    try:
+        file.save(temp_path)
+        temp_path.replace(UPLOADS_DIR / filename)
+    finally:
+        temp_path.unlink(missing_ok=True)  # only left behind if saving failed
 
     return jsonify({"uid": uid})
 
