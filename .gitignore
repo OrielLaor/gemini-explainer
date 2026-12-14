@@ -20,3 +20,6 @@ tests/data/*.json
 
 # Runtime data of the web system (uploads and explanations)
 data/
+
+# Log files of the web system
+logs/
