@@ -9,6 +9,7 @@ output yet, and saves the result as data/outputs/<uid>.json.
 import logging
 import sys
 import time
+from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 
 from explainer.gemini_client import MissingApiKeyError, create_client
@@ -25,6 +26,12 @@ OUTPUTS_DIR = DATA_DIR / "outputs"
 SEPARATOR = "_"
 
 SLEEP_SECONDS = 10
+
+# Log files: logs/explainer/explainer.log, a new file every midnight, 5 old days kept.
+LOGS_DIR = Path(__file__).resolve().parent.parent / "logs" / "explainer"
+LOG_FILE = LOGS_DIR / "explainer.log"
+LOG_BACKUP_DAYS = 5
+LOG_FORMAT = "%(asctime)s %(levelname)s: %(message)s"
 
 # Named explicitly: under "python -m" __name__ would be "__main__"
 logger = logging.getLogger("explainer.service")
@@ -102,10 +109,18 @@ def run_iteration(failed_uids: set[str]) -> None:
 
 
 def _configure_logging() -> None:
-    """Show our logs with a timestamp; hide the INFO logs of third-party libraries."""
+    """Log to the console and to a daily file, with a timestamp.
+
+    Our own logs are shown from INFO; third-party libraries only from WARNING.
+    """
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    file_handler = TimedRotatingFileHandler(
+        LOG_FILE, when="midnight", backupCount=LOG_BACKUP_DAYS, encoding="utf-8"
+    )
     logging.basicConfig(
         level=logging.WARNING,
-        format="%(asctime)s %(levelname)s: %(message)s",
+        format=LOG_FORMAT,
+        handlers=[logging.StreamHandler(), file_handler],
     )
     logging.getLogger("explainer").setLevel(logging.INFO)
 
