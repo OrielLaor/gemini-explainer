@@ -40,6 +40,9 @@ data/                created at runtime, not in Git
   uploads/           uploaded files, waiting for the Explainer
   outputs/           explanations, one <uid>.json per upload
   tmp/               uploads while they are being written
+logs/                created at runtime, not in Git
+  web_api/           web_api.log and the files of the last 5 days
+  explainer/         explainer.log and the files of the last 5 days
 ```
 
 ## Installation
@@ -126,6 +129,28 @@ python -m explainer.service
 ```
 
 Stop each one with Ctrl+C.
+
+### Logs
+
+Both components log to the console and to a file:
+
+- `logs/web_api/web_api.log` - the Web API
+- `logs/explainer/explainer.log` - the Explainer
+
+The `logs/` folder is found relative to the source code, like `data/`, and is not in Git. A new file is started every midnight and the files of the last 5 days are kept (`TimedRotatingFileHandler` with `when="midnight"` and `backupCount=5`). Files are written in UTF-8, so Hebrew filenames show correctly.
+
+What is logged:
+
+- **Web API:** every upload (original name, uid and size), rejected uploads (400), and Flask's request lines, such as `"POST /upload HTTP/1.1" 200`. Terminal color codes are removed from the file.
+- **Explainer:** when it starts, every upload it processes and finishes (with the processing time and how many slides were explained), and errors - both a failed upload and a failed slide.
+
+Every line about an upload contains its uid, so one upload can be followed through both logs:
+
+```bash
+grep 5b4ee481d3944e7fa026a30f372b74a3 logs/*/*.log
+```
+
+Run the Web API without `--debug` when you want logs: in debug mode Flask runs two processes (the server and a code-change watcher), and both may open the same log file.
 
 ### Web API
 
@@ -250,4 +275,4 @@ The assignment mentions the `google-generativeai` package, but it is deprecated.
 - `main` holds only the project skeleton.
 - `explainer-0` is the branch of this stage of the assignment.
 - Every feature was developed in its own branch off `explainer-0` and merged back with `--no-ff`, so each feature shows up as a separate branch in the history: `feature/pptx-parsing`, `feature/gemini-client`, `refactor/prompt-builder`, `feature/async`, `feature/error-handling`, `feature/cli`, `fix/retry-delay-cap`, `feature/system-test` and `docs/readme`.
-- `explainer-1` is the branch of part 2 (the web system), branched from `explainer-0`. Its features: `feature/project-setup`, `feature/web-api-upload`, `feature/web-api-status`, `feature/explainer-service`, `fix/atomic-upload`, `feature/python-client`, `feature/system-test-e2e` and `docs/readme-web-system`.
+- `explainer-1` is the branch of part 2 (the web system), branched from `explainer-0`. Its features: `feature/project-setup`, `feature/web-api-upload`, `feature/web-api-status`, `feature/explainer-service`, `fix/atomic-upload`, `feature/python-client`, `feature/system-test-e2e`, `docs/readme-web-system`, `feature/logging` and `docs/readme-logging`.
