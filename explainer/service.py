@@ -1,9 +1,9 @@
-"""Explainer service: explains presentations dropped into the shared uploads folder.
+"""Explainer service: explains the presentations uploaded through the Web API.
 
 Run with: python -m explainer.service
 
-Every few seconds it scans data/uploads, explains each upload that has no
-output yet, and saves the result as data/outputs/<uid>.json.
+Every few seconds it asks the DB for pending uploads, explains each one, saves
+the result as data/outputs/<uid>.json and updates the upload's status in the DB.
 """
 
 import logging
@@ -12,18 +12,15 @@ import time
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 
+from pptx.exc import PackageNotFoundError
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from db.engine import engine
+from db.models import Upload, UploadStatus
+from db.paths import OUTPUTS_DIR, UPLOADS_DIR
 from explainer.gemini_client import MissingApiKeyError, create_client
 from explainer.pipeline import explain_presentation
-
-# Shared folders - the interface with the Web API: <repo root>/data/{uploads,outputs}
-# Resolved relative to this file, so it works from any working directory.
-# Defined here again on purpose: the components never import from each other.
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-UPLOADS_DIR = DATA_DIR / "uploads"
-OUTPUTS_DIR = DATA_DIR / "outputs"
-
-# Upload filename format, set by the Web API: <timestamp>_<uid>_<original filename>
-SEPARATOR = "_"
 
 SLEEP_SECONDS = 10
 
@@ -37,75 +34,63 @@ LOG_FORMAT = "%(asctime)s %(levelname)s: %(message)s"
 logger = logging.getLogger("explainer.service")
 
 
-def parse_upload_filename(filename: str) -> tuple[str, str] | None:
-    """Return (uid, original name) of an upload, or None if the name isn't in the format."""
-    parts = filename.split(SEPARATOR, 2)
-    if len(parts) != 3:
-        return None
-    _, uid, original_name = parts
-    return uid, original_name
+def reset_stuck_uploads() -> None:
+    """Return uploads that were left in the middle of processing to pending.
 
-
-def output_path_for_uid(uid: str) -> Path:
-    """Return where the explanation of an upload is saved (the Web API looks there)."""
-    return OUTPUTS_DIR / f"{uid}.json"
-
-
-def find_new_uploads(failed_uids: set[str]) -> list[tuple[Path, str, str]]:
-    """Return (path, uid, original name) of every upload that still needs processing.
-
-    An upload is new if it has no output file yet. Uploads that already failed
-    in this run are skipped, so a broken file isn't retried every iteration.
-    Sorted by name, which starts with the timestamp, so the oldest goes first.
+    Called once at startup: nothing is being processed yet, so an upload that is
+    still "processing" was interrupted when the service stopped.
     """
-    new_uploads = []
-    for path in sorted(UPLOADS_DIR.iterdir()):
-        if not path.is_file() or path.name.startswith("."):  # e.g. macOS .DS_Store
-            continue
-        parsed = parse_upload_filename(path.name)
-        if parsed is None:
-            continue
-        uid, original_name = parsed
-        if uid in failed_uids or output_path_for_uid(uid).exists():
-            continue
-        new_uploads.append((path, uid, original_name))
-    return new_uploads
+    with Session(engine) as session:
+        stuck = select(Upload).where(Upload.status == UploadStatus.PROCESSING)
+        for upload in session.scalars(stuck):
+            upload.status = UploadStatus.PENDING
+            logger.info("Retrying interrupted %s (uid %s)", upload.filename, upload.uid.hex)
+        session.commit()
 
 
-def process_upload(path: Path, uid: str, original_name: str) -> None:
+def describe_error(upload: Upload, error: Exception) -> str:
+    """Return the error message that the user sees, without paths of this computer."""
+    if isinstance(error, PackageNotFoundError):
+        return "not a valid .pptx file"
+    message = f"{type(error).__name__}: {error}"
+    return message.replace(str(upload.upload_path), upload.filename)
+
+
+def process_upload(upload: Upload) -> None:
     """Explain one upload and save its output.
 
     The JSON is written to a temporary name first and renamed only when complete,
-    so the Web API never reads a half-written <uid>.json.
+    so a half-written <uid>.json never exists.
     """
-    logger.info("Processing %s (uid %s)", original_name, uid)
-    started = time.monotonic()
-
-    output_path = output_path_for_uid(uid)
-    temp_path = output_path.with_name(f"{uid}.json.tmp")
+    temp_path = upload.output_path.with_suffix(".json.tmp")
     try:
-        explain_presentation(path, temp_path)
-        temp_path.replace(output_path)
+        explain_presentation(upload.upload_path, temp_path)
+        temp_path.replace(upload.output_path)
     finally:
         temp_path.unlink(missing_ok=True)
 
-    logger.info(
-        "Done %s (uid %s) in %.1fs -> %s",
-        original_name, uid, time.monotonic() - started, output_path.name,
-    )
 
+def run_iteration() -> None:
+    """Process every pending upload, oldest first. A failure never stops the others."""
+    with Session(engine) as session:
+        pending = select(Upload).where(Upload.status == UploadStatus.PENDING)
+        for upload in session.scalars(pending.order_by(Upload.upload_time)).all():
+            name, uid = upload.filename, upload.uid.hex
+            logger.info("Processing %s (uid %s)", name, uid)
+            started = time.monotonic()
+            # Committed before the work starts, so the Web API can see it
+            upload.mark_processing()
+            session.commit()
 
-def run_iteration(failed_uids: set[str]) -> None:
-    """Process every new upload once. A failing upload never stops the others."""
-    for path, uid, original_name in find_new_uploads(failed_uids):
-        try:
-            process_upload(path, uid, original_name)
-        except Exception as error:  # noqa: BLE001 - one bad file must not stop the service
-            failed_uids.add(uid)
-            logger.error(
-                "Failed %s (uid %s): %s: %s - skipped until the service restarts",
-                original_name, uid, type(error).__name__, error,
-            )
+            try:
+                process_upload(upload)
+            except Exception as error:  # noqa: BLE001 - one bad file must not stop the service
+                upload.mark_failed(describe_error(upload, error))
+                logger.error("Failed %s (uid %s): %s: %s", name, uid, type(error).__name__, error)
+            else:
+                upload.mark_done()
+                logger.info("Done %s (uid %s) in %.1fs", name, uid, time.monotonic() - started)
+            session.commit()
 
 
 def _configure_logging() -> None:
@@ -135,12 +120,12 @@ def main() -> None:
 
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-    logger.info("Watching %s every %ds", UPLOADS_DIR, SLEEP_SECONDS)
+    reset_stuck_uploads()
+    logger.info("Looking for pending uploads every %ds", SLEEP_SECONDS)
 
-    failed_uids: set[str] = set()
     try:
         while True:
-            run_iteration(failed_uids)
+            run_iteration()
             time.sleep(SLEEP_SECONDS)
     except KeyboardInterrupt:
         logger.info("Stopped")
