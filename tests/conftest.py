@@ -18,6 +18,9 @@ def db_engine(tmp_path, monkeypatch):
     monkeypatch.setattr("web_api.app.engine", engine)
     monkeypatch.setattr("explainer.service.engine", engine)
 
+    # Emails are checked without the DNS, so the tests don't need the network
+    monkeypatch.setattr("web_api.app.CHECK_DOMAIN", False)
+
     for name in ("UPLOADS_DIR", "OUTPUTS_DIR"):
         folder = tmp_path / name.lower()
         folder.mkdir()
