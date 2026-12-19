@@ -1,7 +1,7 @@
 """Web API of the gemini-explainer system.
 
-Receives presentation uploads and saves them into the shared uploads folder,
-where the Explainer picks them up and writes its results into the outputs folder.
+Receives presentation uploads, saves the files into the shared uploads folder and
+records every upload in the database, where the Explainer finds it.
 """
 import json
 import logging
@@ -12,17 +12,12 @@ from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 
 from flask import Flask, jsonify, request
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-# Shared folders - the interface with the Explainer: <repo root>/data/{uploads,outputs}
-# Resolved relative to this file, so it works from any working directory.
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-UPLOADS_DIR = DATA_DIR / "uploads"
-OUTPUTS_DIR = DATA_DIR / "outputs"
-# Uploads are written here first and moved into UPLOADS_DIR only when complete,
-# so the Explainer never reads a half-written file. Kept outside UPLOADS_DIR so
-# find_upload's glob can't match it, and inside DATA_DIR so the move is atomic
-# (Path.replace is atomic only within the same filesystem).
-TMP_DIR = DATA_DIR / "tmp"
+from db.engine import engine
+from db.models import Upload, User
+from db.paths import OUTPUTS_DIR, UPLOADS_DIR
 
 # Log files: logs/web_api/web_api.log, a new file every midnight, 5 old days kept.
 LOGS_DIR = Path(__file__).resolve().parent.parent / "logs" / "web_api"
@@ -81,12 +76,6 @@ app = Flask(__name__)
 
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-TMP_DIR.mkdir(parents=True, exist_ok=True)
-
-
-def build_upload_filename(original_name: str, timestamp: datetime, uid: str) -> str:
-    """Build the name an upload is saved under in the uploads folder."""
-    return SEPARATOR.join([timestamp.strftime(TIMESTAMP_FORMAT), uid, original_name])
 
 
 def parse_upload_filename(filename: str) -> tuple[datetime, str, str]:
@@ -104,9 +93,25 @@ def find_upload(uid: str) -> Path | None:
     return matches[0] if matches else None
 
 
+def get_or_create_user(session: Session, email: str) -> User:
+    """Return the user with this email, adding a new one to the session if needed.
+
+    The caller commits the session.
+    """
+    user = session.scalar(select(User).where(User.email == email))
+    if user is None:
+        user = User(email=email)
+        session.add(user)
+    return user
+
+
 @app.post("/upload")
 def upload():
-    """Save an attached file into the uploads folder and return its uid."""
+    """Save an attached file, record the upload in the DB and return its uid.
+
+    The optional "email" field links the upload to a user. Without it the
+    upload is anonymous.
+    """
     file = request.files.get("file")
     # Path(...).name drops any directory part (e.g. "../../x") but keeps Hebrew names
     original_name = Path(file.filename).name if file and file.filename else ""
@@ -114,17 +119,22 @@ def upload():
         logger.warning("Upload rejected: no file attached in field 'file'")
         return jsonify({"error": "no file attached in field 'file'"}), 400
 
-    uid = uuid.uuid4().hex
-    timestamp = datetime.now(timezone.utc)
-    filename = build_upload_filename(original_name, timestamp, uid)
-    temp_path = TMP_DIR / filename
-    try:
-        file.save(temp_path)
-        temp_path.replace(UPLOADS_DIR / filename)
-    finally:
-        temp_path.unlink(missing_ok=True)  # only left behind if saving failed
+    email = request.form.get("email", "").strip()
 
-    size = (UPLOADS_DIR / filename).stat().st_size
+    # The uid is set here and not by the column default, which only runs when the
+    # upload is saved to the DB: upload_path needs it before that.
+    new_upload = Upload(uid=uuid.uuid4(), filename=original_name)
+    with Session(engine) as session:
+        if email:
+            new_upload.user = get_or_create_user(session, email)
+        # The file is saved before the commit, so once the Explainer can see the
+        # upload in the DB, its file is already complete.
+        file.save(new_upload.upload_path)
+        session.add(new_upload)
+        session.commit()
+        uid = new_upload.uid.hex
+        size = new_upload.upload_path.stat().st_size
+
     logger.info("Uploaded %s (uid %s, %d bytes)", original_name, uid, size)
     return jsonify({"uid": uid})
 
