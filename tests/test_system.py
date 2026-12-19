@@ -19,7 +19,8 @@ DEMO_JSON = DEMO_PPTX.with_suffix(".json")
 
 # Not 8000, so the test doesn't clash with a server you may be running by hand.
 E2E_PORT = 8001
-E2E_EMAIL = "system-test@example.com"
+# Must be a domain that receives mail, unlike example.com. Nothing is sent to it.
+E2E_EMAIL = "gemini-explainer-test@gmail.com"
 SERVER_START_TIMEOUT_SECONDS = 15
 PROCESSING_TIMEOUT_SECONDS = 120
 POLL_INTERVAL_SECONDS = 1

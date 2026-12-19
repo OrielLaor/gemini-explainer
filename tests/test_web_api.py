@@ -76,3 +76,32 @@ def test_status_with_missing_parameters_is_400(client, query) -> None:
 
 def test_upload_without_a_file_is_400(client) -> None:
     assert client.post("/upload", data={"email": EMAIL}).status_code == 400
+
+
+@pytest.mark.parametrize("email", ["banana", "x@mailinator.com"])
+def test_upload_with_a_bad_email_is_400_and_saves_nothing(client, db_engine, email) -> None:
+    data = {"file": (io.BytesIO(b"content"), "a.pptx"), "email": email}
+    response = client.post("/upload", data=data)
+
+    assert response.status_code == 400
+    assert "invalid email" in response.json["error"]
+    with Session(db_engine) as session:
+        assert session.scalars(select(Upload)).all() == []
+        assert session.scalars(select(User)).all() == []
+
+
+def test_email_case_does_not_matter(client, db_engine) -> None:
+    _upload(client, email="Dana@Example.com")
+    latest_uid = _upload(client, email="dana@example.com")
+
+    with Session(db_engine) as session:
+        assert session.scalars(select(User.email)).all() == ["dana@example.com"]
+    for email in ("Dana@Example.com", "dana@example.com"):
+        response = client.get("/status", query_string={"email": email, "filename": "a.pptx"})
+        assert response.json["uid"] == latest_uid
+
+
+def test_status_with_a_bad_email_is_400(client) -> None:
+    response = client.get("/status", query_string={"email": "banana", "filename": "a.pptx"})
+
+    assert response.status_code == 400

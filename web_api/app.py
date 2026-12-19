@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from db.engine import engine
 from db.models import Upload, UploadStatus, User
 from db.paths import OUTPUTS_DIR, UPLOADS_DIR
+from web_api.emails import CHECK_DOMAIN, normalize_email
 
 # Log files: logs/web_api/web_api.log, a new file every midnight, 5 old days kept.
 LOGS_DIR = Path(__file__).resolve().parent.parent / "logs" / "web_api"
@@ -95,6 +96,12 @@ def upload():
         return jsonify({"error": "no file attached in field 'file'"}), 400
 
     email = request.form.get("email", "").strip()
+    if email:
+        try:
+            email = normalize_email(email, check_domain=CHECK_DOMAIN)
+        except ValueError as error:
+            logger.warning("Upload rejected: invalid email: %s", error)
+            return jsonify({"error": f"invalid email: {error}"}), 400
 
     # The uid is set here and not by the column default, which only runs when the
     # upload is saved to the DB: upload_path needs it before that.
@@ -183,6 +190,11 @@ def status_by_email_and_filename():
     filename = request.args.get("filename", "")
     if not email or not filename:
         return jsonify({"error": "both 'email' and 'filename' are required"}), 400
+    try:
+        # Only a search, so there is no need to check the domain again
+        email = normalize_email(email, check_domain=False)
+    except ValueError as error:
+        return jsonify({"error": f"invalid email: {error}"}), 400
 
     with Session(engine) as session:
         return build_status_response(find_latest_upload(session, email, filename))
