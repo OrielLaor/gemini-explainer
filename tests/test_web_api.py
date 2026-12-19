@@ -105,3 +105,33 @@ def test_status_with_a_bad_email_is_400(client) -> None:
     response = client.get("/status", query_string={"email": "banana", "filename": "a.pptx"})
 
     assert response.status_code == 400
+
+
+def test_history_returns_only_the_users_uploads_newest_first(client) -> None:
+    first_uid = _upload(client, filename="first.pptx", email=EMAIL)
+    _upload(client, email="someone-else@example.com")
+    _upload(client)
+    second_uid = _upload(client, filename="second.pptx", email=EMAIL)
+
+    response = client.get("/history", query_string={"email": EMAIL})
+
+    assert response.status_code == 200
+    assert [upload["uid"] for upload in response.json] == [second_uid, first_uid]
+    assert response.json[0]["filename"] == "second.pptx"
+    assert response.json[0]["status"] == "pending"
+    assert "explanation" not in response.json[0]
+
+
+def test_history_without_uploads_is_empty(client) -> None:
+    response = client.get("/history", query_string={"email": EMAIL})
+
+    assert response.status_code == 200
+    assert response.json == []
+
+
+@pytest.mark.parametrize("query", [{}, {"email": ""}, {"email": "banana"}])
+def test_history_with_a_missing_or_bad_email_is_400(client, query) -> None:
+    response = client.get("/history", query_string=query)
+
+    assert response.status_code == 400
+    assert response.json["error"]
