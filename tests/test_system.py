@@ -19,6 +19,7 @@ DEMO_JSON = DEMO_PPTX.with_suffix(".json")
 
 # Not 8000, so the test doesn't clash with a server you may be running by hand.
 E2E_PORT = 8001
+E2E_EMAIL = "system-test@example.com"
 SERVER_START_TIMEOUT_SECONDS = 15
 PROCESSING_TIMEOUT_SECONDS = 120
 POLL_INTERVAL_SECONDS = 1
@@ -97,24 +98,28 @@ def _wait_for_api(client: ExplainerClient, api: subprocess.Popen) -> None:
 
 @requires_gemini_key
 def test_web_system_explains_an_uploaded_presentation() -> None:
-    """Upload demo.pptx through the client; it is pending at first and then done."""
+    """Upload demo.pptx through the client; it is explained and can be found by email."""
+    # Creates the tables if they don't exist yet, e.g. right after cloning the project.
+    subprocess.run([sys.executable, "-m", "db.init_db"], cwd=PROJECT_ROOT, check=True)
+
     client = ExplainerClient(f"http://127.0.0.1:{E2E_PORT}")
     api = _start_process("-m", "flask", "--app", "web_api.app", "run", "--port", str(E2E_PORT))
     explainer = _start_process("-m", "explainer.service")
     try:
         _wait_for_api(client, api)
 
-        uid = client.upload(DEMO_PPTX)
+        uid = client.upload(DEMO_PPTX, email=E2E_EMAIL)
         assert re.fullmatch(r"[0-9a-f]{32}", uid)
 
-        # Checked right after the upload, before the Explainer could process it.
+        # Checked right after the upload. The Explainer may have picked it up already.
         status = client.status(uid)
-        assert status.is_pending()
+        assert status.is_pending() or status.is_processing()
         assert status.filename == DEMO_PPTX.name
         assert status.explanation is None
 
         deadline = time.monotonic() + PROCESSING_TIMEOUT_SECONDS
         while not status.is_done():
+            assert not status.is_failed(), f"processing failed: {status.error_message}"
             assert explainer.poll() is None, "the Explainer stopped"
             assert time.monotonic() < deadline, (
                 f"not processed within {PROCESSING_TIMEOUT_SECONDS}s"
@@ -123,6 +128,7 @@ def test_web_system_explains_an_uploaded_presentation() -> None:
             status = client.status(uid)
 
         _assert_valid_demo_explanations(status.explanation)
+        assert client.status_by_filename(E2E_EMAIL, DEMO_PPTX.name).uid == uid
     finally:
         # Always stop both, so no server is left running and holding the port.
         _stop_process(api)
