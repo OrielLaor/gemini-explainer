@@ -10,4 +10,4 @@ class ExplainerError(Exception):
 
 
 class UploadNotFoundError(ExplainerError):
-    """The Web API has no upload with the given uid (HTTP 404 from status)."""
+    """The Web API has no matching upload (HTTP 404 from status)."""
