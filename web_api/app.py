@@ -149,6 +149,18 @@ def format_time(time: datetime | None) -> str | None:
     return time.replace(tzinfo=timezone.utc).isoformat() if time else None
 
 
+def describe_upload(upload: Upload) -> dict:
+    """Return the metadata of an upload for a JSON response, without the explanation."""
+    return {
+        "uid": upload.uid.hex,
+        "status": upload.status,
+        "filename": upload.filename,
+        "timestamp": format_time(upload.upload_time),
+        "finish_time": format_time(upload.finish_time),
+        "error_message": upload.error_message,
+    }
+
+
 def build_status_response(upload: Upload | None):
     """Build the response of both status endpoints. Call it while the session is open."""
     if upload is None:
@@ -165,15 +177,7 @@ def build_status_response(upload: Upload | None):
     explanation = None
     if upload.status == UploadStatus.DONE:
         explanation = json.loads(upload.output_path.read_text(encoding="utf-8"))
-    return jsonify({
-        "uid": upload.uid.hex,
-        "status": upload.status,
-        "filename": upload.filename,
-        "timestamp": format_time(upload.upload_time),
-        "finish_time": format_time(upload.finish_time),
-        "error_message": upload.error_message,
-        "explanation": explanation,
-    })
+    return jsonify({**describe_upload(upload), "explanation": explanation})
 
 
 @app.get("/status/<uid>")
@@ -198,3 +202,27 @@ def status_by_email_and_filename():
 
     with Session(engine) as session:
         return build_status_response(find_latest_upload(session, email, filename))
+
+
+@app.get("/history")
+def history():
+    """Return all the uploads of a user, newest first, without their explanations.
+
+    An email that never uploaded anything gets an empty list.
+    """
+    email = request.args.get("email", "").strip()
+    if not email:
+        return jsonify({"error": "'email' is required"}), 400
+    try:
+        email = normalize_email(email, check_domain=False)
+    except ValueError as error:
+        return jsonify({"error": f"invalid email: {error}"}), 400
+
+    with Session(engine) as session:
+        uploads = session.scalars(
+            select(Upload)
+            .join(Upload.user)
+            .where(User.email == email)
+            .order_by(Upload.upload_time.desc())
+        )
+        return jsonify([describe_upload(upload) for upload in uploads])

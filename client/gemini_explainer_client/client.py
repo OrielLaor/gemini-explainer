@@ -1,6 +1,7 @@
 """HTTP client for the gemini-explainer Web API."""
 
 from pathlib import Path
+from typing import Any
 
 import requests
 
@@ -58,18 +59,32 @@ class ExplainerClient:
         params = {"email": email, "filename": filename}
         return self._get_status("/status", f"filename {filename} of {email}", params)
 
+    def history(self, email: str) -> list[Status]:
+        """Return all the uploads of a user, newest first.
+
+        The explanations aren't included: get them with status(upload.uid).
+        A user with no uploads gets an empty list.
+        Raises ExplainerError if the email is invalid or the request fails.
+        """
+        uploads = self._get_json("/history", f"History of {email}", {"email": email})
+        return [Status.from_json(upload) for upload in uploads]
+
     def _get_status(self, url_path: str, target: str, params: dict | None = None) -> Status:
-        """Send a status request. `target` describes the upload in error messages."""
+        """Request the status of one upload. `target` describes it in error messages."""
+        return Status.from_json(self._get_json(url_path, f"Status check of {target}", params))
+
+    def _get_json(self, url_path: str, action: str, params: dict | None = None) -> Any:
+        """Send a GET request and return its JSON. `action` describes it in error messages."""
         try:
             response = requests.get(
                 f"{self.base_url}{url_path}", params=params, timeout=self.timeout
             )
         except requests.RequestException as error:
-            raise ExplainerError(f"Status check of {target} failed: {error}") from error
+            raise ExplainerError(f"{action} failed: {error}") from error
         if response.status_code == 404:
-            raise UploadNotFoundError(f"No upload found with {target}")
-        self._raise_for_error(response, f"Status check of {target} failed")
-        return Status.from_json(response.json())
+            raise UploadNotFoundError(f"{action} failed: no such upload")
+        self._raise_for_error(response, f"{action} failed")
+        return response.json()
 
     @staticmethod
     def _raise_for_error(response: requests.Response, message: str) -> None:

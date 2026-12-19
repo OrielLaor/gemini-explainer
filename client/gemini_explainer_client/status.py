@@ -16,7 +16,7 @@ class Status:
 
     `finish_time` is set once the processing ended, successfully or not.
     `error_message` is set only when the status is failed, and `explanation`
-    only when it is done.
+    only when it is done. Uploads from the history never have an explanation.
     """
 
     uid: str
@@ -29,7 +29,7 @@ class Status:
 
     @classmethod
     def from_json(cls, data: dict) -> "Status":
-        """Build a Status from the JSON object returned by the status endpoint."""
+        """Build a Status from the JSON object returned by the status or history endpoint."""
         finish_time = data["finish_time"]
         return cls(
             uid=data["uid"],
@@ -38,7 +38,7 @@ class Status:
             timestamp=datetime.fromisoformat(data["timestamp"]),
             finish_time=datetime.fromisoformat(finish_time) if finish_time else None,
             error_message=data["error_message"],
-            explanation=data["explanation"],
+            explanation=data.get("explanation"),
         )
 
     def is_pending(self) -> bool:
