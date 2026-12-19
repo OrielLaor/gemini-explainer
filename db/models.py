@@ -3,9 +3,12 @@
 import uuid
 from datetime import datetime, timezone
 from enum import StrEnum
+from pathlib import Path
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, Text, Uuid
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+from db.paths import OUTPUTS_DIR, UPLOADS_DIR
 
 
 def utc_now() -> datetime:
@@ -63,3 +66,30 @@ class Upload(Base):
     __table_args__ = (
         CheckConstraint(status.in_(list(UploadStatus)), name="valid_status"),
     )
+
+    @property
+    def upload_path(self) -> Path:
+        """Where the uploaded file is saved: the uid with the original extension."""
+        return UPLOADS_DIR / f"{self.uid.hex}{Path(self.filename).suffix}"
+
+    @property
+    def output_path(self) -> Path:
+        """Where the explanation of this upload is saved."""
+        return OUTPUTS_DIR / f"{self.uid.hex}.json"
+
+    # The methods below only change the object. The caller commits the change.
+
+    def mark_processing(self) -> None:
+        """Record that the Explainer started working on this upload."""
+        self.status = UploadStatus.PROCESSING
+
+    def mark_done(self) -> None:
+        """Record that the explanation is ready."""
+        self.status = UploadStatus.DONE
+        self.finish_time = utc_now()
+
+    def mark_failed(self, error_message: str) -> None:
+        """Record that the processing failed, and why."""
+        self.status = UploadStatus.FAILED
+        self.finish_time = utc_now()
+        self.error_message = error_message
