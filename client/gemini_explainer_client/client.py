@@ -19,8 +19,11 @@ class ExplainerClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
-    def upload(self, path: str | Path) -> str:
+    def upload(self, path: str | Path, email: str | None = None) -> str:
         """Upload a file and return its uid.
+
+        With an email, the upload can later be found with status_by_filename.
+        Without one it is anonymous, and the uid is the only way to find it.
 
         Raises ExplainerError if talking to the Web API fails. A local file that
         doesn't exist raises FileNotFoundError as usual - the server isn't involved.
@@ -31,6 +34,7 @@ class ExplainerClient:
                 response = requests.post(
                     f"{self.base_url}/upload",
                     files={"file": (path.name, file)},
+                    data={"email": email} if email else None,
                     timeout=self.timeout,
                 )
             except requests.RequestException as error:
@@ -39,18 +43,32 @@ class ExplainerClient:
         return response.json()["uid"]
 
     def status(self, uid: str) -> Status:
-        """Return the status of an upload.
+        """Return the status of the upload with this uid.
 
-        Raises UploadNotFoundError if there is no upload with this uid,
-        and ExplainerError on any other failure.
+        Raises UploadNotFoundError if there is no such upload, and ExplainerError
+        on any other failure.
         """
+        return self._get_status(f"/status/{uid}", f"uid {uid}")
+
+    def status_by_filename(self, email: str, filename: str) -> Status:
+        """Return the status of the user's latest upload with this filename.
+
+        Raises the same exceptions as status.
+        """
+        params = {"email": email, "filename": filename}
+        return self._get_status("/status", f"filename {filename} of {email}", params)
+
+    def _get_status(self, url_path: str, target: str, params: dict | None = None) -> Status:
+        """Send a status request. `target` describes the upload in error messages."""
         try:
-            response = requests.get(f"{self.base_url}/status/{uid}", timeout=self.timeout)
+            response = requests.get(
+                f"{self.base_url}{url_path}", params=params, timeout=self.timeout
+            )
         except requests.RequestException as error:
-            raise ExplainerError(f"Status check of {uid} failed: {error}") from error
+            raise ExplainerError(f"Status check of {target} failed: {error}") from error
         if response.status_code == 404:
-            raise UploadNotFoundError(f"No upload found with uid {uid}")
-        self._raise_for_error(response, f"Status check of {uid} failed")
+            raise UploadNotFoundError(f"No upload found with {target}")
+        self._raise_for_error(response, f"Status check of {target} failed")
         return Status.from_json(response.json())
 
     @staticmethod
