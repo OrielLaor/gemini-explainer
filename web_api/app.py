@@ -1,7 +1,7 @@
 """Web API of the gemini-explainer system.
 
-Receives presentation uploads and saves them into the shared uploads folder,
-where the Explainer picks them up and writes its results into the outputs folder.
+Receives presentation uploads, saves the files into the shared uploads folder and
+records every upload in the database, where the Explainer finds it.
 """
 import json
 import logging
@@ -12,17 +12,12 @@ from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 
 from flask import Flask, jsonify, request
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-# Shared folders - the interface with the Explainer: <repo root>/data/{uploads,outputs}
-# Resolved relative to this file, so it works from any working directory.
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-UPLOADS_DIR = DATA_DIR / "uploads"
-OUTPUTS_DIR = DATA_DIR / "outputs"
-# Uploads are written here first and moved into UPLOADS_DIR only when complete,
-# so the Explainer never reads a half-written file. Kept outside UPLOADS_DIR so
-# find_upload's glob can't match it, and inside DATA_DIR so the move is atomic
-# (Path.replace is atomic only within the same filesystem).
-TMP_DIR = DATA_DIR / "tmp"
+from db.engine import engine
+from db.models import Upload, UploadStatus, User
+from db.paths import OUTPUTS_DIR, UPLOADS_DIR
 
 # Log files: logs/web_api/web_api.log, a new file every midnight, 5 old days kept.
 LOGS_DIR = Path(__file__).resolve().parent.parent / "logs" / "web_api"
@@ -33,16 +28,6 @@ LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 # Werkzeug colors some request lines (e.g. 404) with ANSI escape codes,
 # which are noise in a file.
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
-
-# Upload filename format: <timestamp>_<uid>_<original filename>
-# The timestamp and the uid never contain the separator, so the name can be
-# split back with name.split(SEPARATOR, 2) even if the original name contains it.
-SEPARATOR = "_"
-TIMESTAMP_FORMAT = "%Y%m%dT%H%M%SZ"  # UTC, e.g. 20261214T114500Z
-
-# A valid uid is uuid4().hex: exactly 32 lowercase hex characters.
-# Checked before the uid goes into a glob pattern, so "*" or "?" can't match other files.
-UID_PATTERN = re.compile(r"[0-9a-f]{32}")
 
 
 class _PlainFormatter(logging.Formatter):
@@ -81,32 +66,27 @@ app = Flask(__name__)
 
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def build_upload_filename(original_name: str, timestamp: datetime, uid: str) -> str:
-    """Build the name an upload is saved under in the uploads folder."""
-    return SEPARATOR.join([timestamp.strftime(TIMESTAMP_FORMAT), uid, original_name])
+def get_or_create_user(session: Session, email: str) -> User:
+    """Return the user with this email, adding a new one to the session if needed.
 
-
-def parse_upload_filename(filename: str) -> tuple[datetime, str, str]:
-    """Split an upload filename back into (timestamp in UTC, uid, original name)."""
-    timestamp_text, uid, original_name = filename.split(SEPARATOR, 2)
-    timestamp = datetime.strptime(timestamp_text, TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc)
-    return timestamp, uid, original_name
-
-
-def find_upload(uid: str) -> Path | None:
-    """Return the uploaded file with the given uid, or None if there is none."""
-    if not UID_PATTERN.fullmatch(uid):
-        return None
-    matches = sorted(UPLOADS_DIR.glob(f"*{SEPARATOR}{uid}{SEPARATOR}*"))
-    return matches[0] if matches else None
+    The caller commits the session.
+    """
+    user = session.scalar(select(User).where(User.email == email))
+    if user is None:
+        user = User(email=email)
+        session.add(user)
+    return user
 
 
 @app.post("/upload")
 def upload():
-    """Save an attached file into the uploads folder and return its uid."""
+    """Save an attached file, record the upload in the DB and return its uid.
+
+    The optional "email" field links the upload to a user. Without it the
+    upload is anonymous.
+    """
     file = request.files.get("file")
     # Path(...).name drops any directory part (e.g. "../../x") but keeps Hebrew names
     original_name = Path(file.filename).name if file and file.filename else ""
@@ -114,45 +94,95 @@ def upload():
         logger.warning("Upload rejected: no file attached in field 'file'")
         return jsonify({"error": "no file attached in field 'file'"}), 400
 
-    uid = uuid.uuid4().hex
-    timestamp = datetime.now(timezone.utc)
-    filename = build_upload_filename(original_name, timestamp, uid)
-    temp_path = TMP_DIR / filename
-    try:
-        file.save(temp_path)
-        temp_path.replace(UPLOADS_DIR / filename)
-    finally:
-        temp_path.unlink(missing_ok=True)  # only left behind if saving failed
+    email = request.form.get("email", "").strip()
 
-    size = (UPLOADS_DIR / filename).stat().st_size
+    # The uid is set here and not by the column default, which only runs when the
+    # upload is saved to the DB: upload_path needs it before that.
+    new_upload = Upload(uid=uuid.uuid4(), filename=original_name)
+    with Session(engine) as session:
+        if email:
+            new_upload.user = get_or_create_user(session, email)
+        # The file is saved before the commit, so once the Explainer can see the
+        # upload in the DB, its file is already complete.
+        file.save(new_upload.upload_path)
+        session.add(new_upload)
+        session.commit()
+        uid = new_upload.uid.hex
+        size = new_upload.upload_path.stat().st_size
+
     logger.info("Uploaded %s (uid %s, %d bytes)", original_name, uid, size)
     return jsonify({"uid": uid})
 
 
-@app.get("/status/<uid>")
-def status(uid: str):
-    """Return the status of an upload, with its explanation once it is processed."""
-    upload_path = find_upload(uid)
-    if upload_path is None:
+def find_upload_by_uid(session: Session, uid: str) -> Upload | None:
+    """Return the upload with this uid, or None if there is none."""
+    try:
+        parsed_uid = uuid.UUID(uid)
+    except ValueError:  # not a uid at all
+        return None
+    return session.scalar(select(Upload).where(Upload.uid == parsed_uid))
+
+
+def find_latest_upload(session: Session, email: str, filename: str) -> Upload | None:
+    """Return the user's latest upload with this filename, or None if there is none."""
+    return session.scalar(
+        select(Upload)
+        .join(Upload.user)
+        .where(User.email == email, Upload.filename == filename)
+        .order_by(Upload.upload_time.desc())
+        .limit(1)
+    )
+
+
+def format_time(time: datetime | None) -> str | None:
+    """Return a time from the DB as ISO text, or None if it isn't set.
+
+    Times are saved in UTC, but SQLite doesn't keep the timezone, so it is added back.
+    """
+    return time.replace(tzinfo=timezone.utc).isoformat() if time else None
+
+
+def build_status_response(upload: Upload | None):
+    """Build the response of both status endpoints. Call it while the session is open."""
+    if upload is None:
         return jsonify({
+            "uid": None,
             "status": "not found",
             "filename": None,
             "timestamp": None,
+            "finish_time": None,
+            "error_message": None,
             "explanation": None,
         }), 404
 
-    timestamp, _, original_name = parse_upload_filename(upload_path.name)
-    output_path = OUTPUTS_DIR / f"{uid}.json"
-    if output_path.exists():
-        upload_status = "done"
-        explanation = json.loads(output_path.read_text(encoding="utf-8"))
-    else:
-        upload_status = "pending"
-        explanation = None
-
+    explanation = None
+    if upload.status == UploadStatus.DONE:
+        explanation = json.loads(upload.output_path.read_text(encoding="utf-8"))
     return jsonify({
-        "status": upload_status,
-        "filename": original_name,
-        "timestamp": timestamp.isoformat(),
+        "uid": upload.uid.hex,
+        "status": upload.status,
+        "filename": upload.filename,
+        "timestamp": format_time(upload.upload_time),
+        "finish_time": format_time(upload.finish_time),
+        "error_message": upload.error_message,
         "explanation": explanation,
     })
+
+
+@app.get("/status/<uid>")
+def status_by_uid(uid: str):
+    """Return the status of the upload with this uid."""
+    with Session(engine) as session:
+        return build_status_response(find_upload_by_uid(session, uid))
+
+
+@app.get("/status")
+def status_by_email_and_filename():
+    """Return the status of a user's latest upload with the given filename."""
+    email = request.args.get("email", "").strip()
+    filename = request.args.get("filename", "")
+    if not email or not filename:
+        return jsonify({"error": "both 'email' and 'filename' are required"}), 400
+
+    with Session(engine) as session:
+        return build_status_response(find_latest_upload(session, email, filename))
